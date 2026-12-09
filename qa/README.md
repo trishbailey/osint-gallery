@@ -15,3 +15,13 @@ python3 qa/test_color_frame.py         # self-test on the fixture pages in qa/fi
 ```
 
 Needs Playwright with Chromium and Pillow.
+
+## How it measures
+
+- The page is scrolled through once so lazy images load, running animations are finished, then animations are frozen. Reduced-motion is requested.
+- Four sets of overlapping viewport screenshots are taken (normal, text hidden, greyscale, greyscale with text hidden). Overlap lets the check pick a tile where a sticky header does not cover the text. Text inside a sticky sidebar is read from the unscrolled tile.
+- Background: the text-hidden screenshot at the glyph pixels (found by comparing normal and text-hidden screenshots). Ink: the element's computed colour, composited with its opacity.
+- Text that is fully transparent, inside closed `<details>`, scrolled out of an overflow container, or that appears or disappears during the captures (timed hints) is skipped.
+- Results print one block per page as it finishes.
+
+Known limits: text with a gradient fill (`background-clip: text`), text under a normal-sized `clip-path`, and text covered by another element are not handled specially. Group opacity is approximated by multiplying ancestor opacities.

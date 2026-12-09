@@ -34,8 +34,19 @@ from playwright.sync_api import sync_playwright
 
 COLLECT_JS = r"""() => {
   const out = [];
-  const parse = c => { const m = (c || '').match(/[\d.]+/g); if (!m) return null;
-    return {r: +m[0], g: +m[1], b: +m[2], a: m.length > 3 ? +m[3] : 1}; };
+  window.__cfEls = [];
+  // Normalise any CSS colour (rgb(), rgba(), color(srgb ...), oklch(), ...) to 0..255 sRGB via canvas.
+  const cv = document.createElement('canvas'); cv.width = cv.height = 1;
+  const ctx = cv.getContext('2d', {willReadFrequently: true});
+  const parse = c => {
+    if (!c || c === 'none' || /url\(/.test(c)) return null;  // unsupported paint (gradient/pattern): fall back to rendered pixels
+    if (!(window.CSS && CSS.supports && CSS.supports('color', c))) return null;
+    ctx.clearRect(0, 0, 1, 1);
+    ctx.fillStyle = c;
+    ctx.fillRect(0, 0, 1, 1);
+    const d = ctx.getImageData(0, 0, 1, 1).data;
+    return {r: d[0], g: d[1], b: d[2], a: d[3] / 255};
+  };
   const visibleChain = el => {
     let o = 1;
     for (let e = el; e && e.nodeType === 1; e = e.parentElement) {
@@ -66,11 +77,11 @@ COLLECT_JS = r"""() => {
     if (!rect) return;
     if (!rect.width || !rect.height) return;
     const op = visibleChain(el);
-    if (!op) return;
+    if (op < 0.05) return;  // fully transparent (e.g. chart layers faded in later on scroll)
     if (el.checkVisibility && !el.checkVisibility({contentVisibilityAuto: true, visibilityProperty: true, opacityProperty: true})) return;  // closed <details>, hidden panels
     if (!/[\p{L}\p{N}]/u.test(text)) return;  // legend swatches and symbols (■ ● ▲) are graphics, not text
-    const vw = document.documentElement.clientWidth, vh = document.documentElement.clientHeight;
     if (rect.left + scrollX >= document.documentElement.scrollWidth || rect.top + scrollY >= document.documentElement.scrollHeight) return;
+    if (rect.left + rect.width + scrollX <= 0 || rect.top + rect.height + scrollY <= 0) return;
     for (let e = el; e && e.nodeType === 1; e = e.parentElement) {  // clipped or parked off-canvas (screen-reader text)
       const c = getComputedStyle(e);
       if ((c.clip && c.clip !== 'auto') || (c.clipPath && c.clipPath !== 'none' && e !== document.body)) { const q = e.getBoundingClientRect(); if (q.width <= 1 || q.height <= 1) return; }
@@ -78,10 +89,18 @@ COLLECT_JS = r"""() => {
     const px = parseFloat(cs.fontSize) * scale;
     const bold = weightOf(cs) >= 700;
     const large = px >= 24 || (bold && px >= 18.66);
+    (window.__cfEls = window.__cfEls || []).push(el);
+    const stickyIds = [];
+    for (let e = el; e && e.nodeType === 1; e = e.parentElement) {
+      if (['sticky', 'fixed'].includes(getComputedStyle(e).position)) {
+        if (!e.__cfStickyId) e.__cfStickyId = ++window.__cfStickySeq || (window.__cfStickySeq = 1);
+        stickyIds.push(e.__cfStickyId);
+      }
+    }
     out.push({id: ++id, tag: el.tagName.toLowerCase(), cls: (el.getAttribute('class') || '').slice(0, 40),
       text: text.replace(/\s+/g, ' ').trim().slice(0, 60),
       x: rect.left + scrollX, y: rect.top + scrollY, w: rect.width, h: rect.height,
-      color: col, opacity: op, px: Math.round(px * 10) / 10, bold, large, need: large ? 3 : 4.5});
+      stickyIds, color: col, opacity: op, px: Math.round(px * 10) / 10, bold, large, need: large ? 3 : 4.5});
   };
   // HTML text: one entry per element that holds its own text, using the union of its text-node rects
   for (const el of document.body.querySelectorAll('*')) {
@@ -108,25 +127,93 @@ COLLECT_JS = r"""() => {
 }"""
 
 HIDE_TEXT_CSS = """
-  *:not(svg):not(svg *) { color: transparent !important; text-shadow: none !important;
-     -webkit-text-fill-color: transparent !important; text-decoration-color: transparent !important; }
+  *:not(svg):not(svg *) { -webkit-text-fill-color: transparent !important; text-decoration-color: transparent !important; }
   svg text, svg text *, svg tspan { fill: transparent !important; }
-  *::before, *::after { color: transparent !important; -webkit-text-fill-color: transparent !important; }
+  *::before, *::after { -webkit-text-fill-color: transparent !important; }
   * { caret-color: transparent !important; }
 """
+MARK_JS = r"""() => {
+  // Pin each element's own colour so hiding the text fill (and currentColor paints that follow a
+  // parent's colour) cannot change anything but the glyphs.
+  const props = ['color', 'background-color', 'border-top-color', 'border-right-color', 'border-bottom-color',
+                 'border-left-color', 'fill', 'stroke', 'outline-color'];
+  const saved = [];
+  for (const el of document.querySelectorAll('*')) {
+    const cs = getComputedStyle(el);
+    const isText = el.namespaceURI && el.namespaceURI.includes('svg') && ['text', 'tspan'].includes(el.tagName.toLowerCase());
+    for (const p of props) {
+      if (isText && p === 'fill') continue;  // the glyph fill itself is what we hide
+      const v = cs.getPropertyValue(p);
+      if (!v) continue;
+      saved.push([el, p, el.style.getPropertyValue(p), el.style.getPropertyPriority(p)]);
+      el.style.setProperty(p, v, 'important');
+    }
+  }
+  window.__cfSaved = saved;
+  return saved.length;
+}"""
+UNMARK_JS = r"""() => {
+  for (const [el, p, v, prio] of (window.__cfSaved || [])) {
+    if (v) el.style.setProperty(p, v, prio); else el.style.removeProperty(p);
+  }
+  window.__cfSaved = null;
+}"""
 
 GREY_CSS = "html { filter: grayscale(1) !important; }"
 
+SETTLE_JS = r"""async () => {
+  // Load lazy images and let late layout settle before positions are recorded, so the four
+  // screenshots and the recorded boxes describe the same layout.
+  const lazy = [...document.images].filter(img => img.loading === 'lazy');
+  for (const img of lazy) { img.loading = 'eager'; }
+  const total = Math.max(document.documentElement.scrollHeight, document.body.scrollHeight);
+  for (let y = 0; y < total; y += 800) { window.scrollTo(0, y); await new Promise(r => setTimeout(r, 60)); }
+  window.scrollTo(0, 0);
+  await Promise.all([...document.images].map(img => img.complete ? null : new Promise(r => {
+    img.addEventListener('load', r, {once: true}); img.addEventListener('error', r, {once: true}); setTimeout(r, 5000); })));
+  for (const img of lazy) { img.loading = 'lazy'; }
+  if (document.fonts && document.fonts.ready) { try { await document.fonts.ready; } catch (e) {} }
+  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+}"""
+GONE_JS = r"""() => {
+  // Text that appeared or disappeared during the captures (timed hints, animated panels) cannot be
+  // measured reliably, because the four screenshots then show different content.
+  const els = window.__cfEls || [];
+  return els.map(el => !el.isConnected || (el.checkVisibility && !el.checkVisibility({contentVisibilityAuto: true, visibilityProperty: true, opacityProperty: true})));
+}"""
+
 KEY_JS = r"""() => {
-  const sels = ['[data-key-item]', '[aria-label*="Headline numbers" i] .kpi-n', '[aria-label*="Headline numbers" i] .kpi > b',
-                '[aria-label*="in numbers" i] .kpi-n', '.kpis .kpi-n', '.kpis .kpi > b', '.kpis .kpi b'];
-  for (const s of sels) {
-    const els = [...document.querySelectorAll(s)].filter(e => { const r = e.getBoundingClientRect(); return r.width && r.height && getComputedStyle(e).visibility !== 'hidden'; });
-    if (els.length) return els.map(e => { const r = e.getBoundingClientRect();
-      let op = 1; for (let a = e; a && a.nodeType === 1; a = a.parentElement) op *= parseFloat(getComputedStyle(a).opacity || '1');
-      const vis = !e.checkVisibility || e.checkVisibility({contentVisibilityAuto: true, visibilityProperty: true, opacityProperty: true});
-      return {sel: s, text: e.textContent.replace(/\s+/g, ' ').trim().slice(0, 40), x: r.left + scrollX, y: r.top + scrollY, w: r.width, h: r.height,
-              color: getComputedStyle(e).color, opacity: op, vis}; }).filter(k => k.vis);
+  const blocks = ['[data-key-item]', '[aria-label*="Headline numbers" i]', '[aria-label*="in numbers" i]', '.kpis'];
+  const numberish = e => /\d/.test(e.textContent);
+  const visible = e => { const r = e.getBoundingClientRect();
+    return r.width && r.height && (!e.checkVisibility || e.checkVisibility({contentVisibilityAuto: true, visibilityProperty: true, opacityProperty: true})); };
+  const describe = (e, s) => { const r = e.getBoundingClientRect();
+    const cs = getComputedStyle(e);
+    let op = 1; for (let a = e; a && a.nodeType === 1; a = a.parentElement) op *= parseFloat(getComputedStyle(a).opacity || '1');
+    // document coords from the layout box; sticky/fixed elements are handled by tiled screenshots
+    const stickyIds = [];
+    for (let a = e; a && a.nodeType === 1; a = a.parentElement) {
+      if (['sticky', 'fixed'].includes(getComputedStyle(a).position)) {
+        if (!a.__cfStickyId) a.__cfStickyId = ++window.__cfStickySeq || (window.__cfStickySeq = 1);
+        stickyIds.push(a.__cfStickyId);
+      }
+    }
+    return {sel: s, stickyIds, text: e.textContent.replace(/\s+/g, ' ').trim().slice(0, 40), x: r.left + scrollX, y: r.top + scrollY, w: r.width, h: r.height,
+            vx: r.left, vy: r.top, color: cs.color, fill: cs.fill, opacity: op}; };
+  for (const b of blocks) {
+    const roots = [...document.querySelectorAll(b)];
+    if (!roots.length) continue;
+    let found = [];
+    if (b === '[data-key-item]') found = roots.filter(visible);
+    else {
+      for (const root of roots) {
+        let c = [...root.querySelectorAll('.kpi-n, .kpi > b, .kpi b, b, strong')].filter(e => numberish(e) && visible(e));
+        // keep the outermost number element only
+        c = c.filter(e => !c.some(o => o !== e && o.contains(e)));
+        found.push(...c);
+      }
+    }
+    if (found.length) return found.map(e => describe(e, b));
   }
   return [];
 }"""
@@ -138,12 +225,6 @@ def _lum(rgb):
         return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
     r, g, b = (lin(c) for c in rgb[:3])
     return 0.2126 * r + 0.7152 * g + 0.0722 * b
-
-
-def _lin_inv(y):
-    """Inverse sRGB transfer: linear luminance -> 0..255 grey level."""
-    c = 12.92 * y if y <= 0.0031308 else 1.055 * (y ** (1 / 2.4)) - 0.055
-    return max(0.0, min(255.0, c * 255.0))
 
 
 def contrast(a, b):
@@ -168,137 +249,281 @@ def _quant(c, q=8):
     return tuple(int(x // q) for x in c)
 
 
-def _dominant(img, box, ignore=None, ignore_tol=40):
-    """Most common colour in box (quantised), optionally ignoring pixels close to `ignore`."""
-    from collections import Counter
-    x0, y0, x1, y1 = box
-    x0 = max(0, int(x0)); y0 = max(0, int(y0)); x1 = min(img.width, int(x1) + 1); y1 = min(img.height, int(y1) + 1)
-    if x1 <= x0 or y1 <= y0:
-        return None, 0, 0
-    px = img.load()
-    cnt, sums = Counter(), {}
-    total = 0
-    for y in range(y0, y1):
-        for x in range(x0, x1):
-            c = px[x, y]
-            if ignore is not None and sum(abs(c[i] - ignore[i]) for i in range(3)) < ignore_tol:
+FREEZE_CSS = """
+  *, *::before, *::after { animation-play-state: paused !important; transition: none !important; }
+  html { scroll-behavior: auto !important; }
+"""
+STICKY_JS = r"""(withIds) => {
+  // Viewport rectangles of visible sticky/fixed elements (they are painted at a fixed viewport
+  // position, so in a scrolled tile they cover content that sits elsewhere in the document).
+  const out = [];
+  for (const e of document.querySelectorAll('body *')) {
+    const cs = getComputedStyle(e);
+    if (!['sticky', 'fixed'].includes(cs.position)) continue;
+    if (cs.visibility === 'hidden' || cs.display === 'none' || parseFloat(cs.opacity || '1') === 0) continue;
+    const r = e.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) continue;
+    if (r.bottom <= 0 || r.top >= innerHeight || r.right <= 0 || r.left >= innerWidth) continue;
+    if (withIds) {
+      if (!e.__cfStickyId) e.__cfStickyId = ++window.__cfStickySeq || (window.__cfStickySeq = 1);
+      out.push([r.left, r.top, r.right, r.bottom, e.__cfStickyId]);
+    } else out.push([r.left, r.top, r.right, r.bottom]);
+  }
+  return out;
+}"""
+
+
+class Tiles:
+    """Viewport screenshots taken while scrolling down the page, so sticky/fixed elements are
+    captured where they are painted instead of where a full-page screenshot would put them."""
+
+    def __init__(self, pg):
+        self.pg = pg
+        self.vh = (pg.viewport_size or {}).get("height") or pg.evaluate("() => window.innerHeight")
+        self.overlap = 300  # overlapping tiles so content hidden under a sticky header in one tile is clear in another
+        self.tiles = []
+
+    def capture(self, hide_text=False, grey=False):
+        pg = self.pg
+        styles = []
+        try:
+            if hide_text:
+                pg.evaluate(MARK_JS)
+                styles.append(pg.add_style_tag(content=HIDE_TEXT_CSS))
+            if grey:
+                styles.append(pg.add_style_tag(content=GREY_CSS))
+            pg.wait_for_timeout(250)
+            total = pg.evaluate("() => Math.max(document.documentElement.scrollHeight, document.body.scrollHeight)")
+            y = 0
+            prev = -1
+            while True:
+                pg.evaluate("y => window.scrollTo(0, y)", y)
+                pg.wait_for_timeout(200)
+                sy = pg.evaluate("() => window.scrollY")
+                if sy <= prev:
+                    break  # scroll did not advance
+                prev = sy
+                sticky = pg.evaluate(STICKY_JS, True)  # list of overlay rects in viewport coords, with ids
+                img = _load(pg.screenshot(scale="css"))
+                self.tiles.append((sy, img, sticky))
+                if sy + self.vh >= total - 1:
+                    break
+                step = max(200, self.vh - self.overlap)
+                y = sy + step
+                if y + self.vh > total and total > self.vh:
+                    y = total - self.vh  # last tile flush with the bottom
+        finally:
+            for st in styles:
+                try:
+                    st.evaluate("e => e.remove()")
+                except Exception:
+                    pass
+            if hide_text:
+                pg.evaluate(UNMARK_JS)
+            pg.evaluate("() => window.scrollTo(0, 0)")
+            pg.wait_for_timeout(150)
+        return self
+
+    def crop(self, box, pad=0, ignore_sticky=()):
+        """Crop document-coordinate box (x0, y0, x1, y1) from the best tile. Returns a PIL image or None.
+        Picks a tile where the padded box is fully inside the viewport and not covered by a
+        sticky/fixed overlay; falls back to the tile where the box is most centred."""
+        x0, y0, x1, y1 = box
+        px0, py0, px1, py1 = x0 - pad, y0 - pad, x1 + pad, y1 + pad
+        cands = []
+        for sy, img, overlays in self.tiles:
+            vy0, vy1 = py0 - sy, py1 - sy
+            if vy0 < 0 or vy1 > img.height:
                 continue
-            k = _quant(c)
-            cnt[k] += 1
-            s = sums.setdefault(k, [0, 0, 0])
-            for i in range(3):
-                s[i] += c[i]
-            total += 1
-    if not total:
-        return None, 0, 0
-    k, n = cnt.most_common(1)[0]
-    return tuple(v / n for v in sums[k]), n, total
+            vx0, vx1 = px0, px1
+            # a sticky/fixed element that contains the text itself (a sticky sidebar) is not an overlay for it
+            covered = any(not (vx1 <= o[0] or vx0 >= o[2] or vy1 <= o[1] or vy0 >= o[3])
+                          for o in (overlays or []) if not (len(o) > 4 and o[4] in ignore_sticky))
+            centre = abs((vy0 + vy1) / 2 - img.height / 2)
+            cands.append((1 if covered else 0, centre, sy, img))
+        if not cands:
+            # element taller than a viewport: use the tile containing its top
+            for sy, img, overlays in self.tiles:
+                if sy <= y0 < sy + img.height:
+                    cands.append((0, 0, sy, img)); break
+        if not cands:
+            return None
+        if ignore_sticky:
+            # Text inside a sticky/fixed container stays at its viewport position while the window
+            # scrolls, so its recorded document coordinates only match the first (unscrolled) tile.
+            cands.sort(key=lambda c: (c[2], c[0], c[1]))
+        else:
+            cands.sort(key=lambda c: (c[0], c[1]))
+        _, _, sy, img = cands[0]
+        cx0 = max(0, int(x0 - pad)); cy0 = max(0, int(y0 - sy - pad))
+        cx1 = min(img.width, int(x1 + pad) + 1); cy1 = min(img.height, int(y1 - sy + pad) + 1)
+        if cx1 <= cx0 or cy1 <= cy0:
+            return None
+        return img.crop((cx0, cy0, cx1, cy1))
+
+
+def _pixels(im):
+    return list(im.get_flattened_data()) if hasattr(im, 'get_flattened_data') else list(im.getdata())
+
+
+def _clusters(pixels, q=8):
+    from collections import Counter
+    cnt, sums = Counter(), {}
+    for c in pixels:
+        k = _quant(c, q)
+        cnt[k] += 1
+        s = sums.setdefault(k, [0, 0, 0])
+        for i in range(3):
+            s[i] += c[i]
+    return [(tuple(v / n for v in sums[k]), n) for k, n in cnt.most_common()]
+
+
+def _dist(a, b):
+    return sum(abs(a[i] - b[i]) for i in range(3))
 
 
 def check_page(pg, strict=False, slug=""):
-    """Run both checks on an already loaded Playwright page. Returns a result dict."""
-    texts = pg.evaluate(COLLECT_JS)
-    pg.add_style_tag(content=HIDE_TEXT_CSS)
-    pg.wait_for_timeout(300)
-    bg_img = _load(pg.screenshot(full_page=True))
-    # restore text: remove the injected style
-    pg.evaluate("css => { for (const s of document.querySelectorAll('style')) if (s.textContent === css) s.remove(); }", HIDE_TEXT_CSS)
-    fails = []
-    for t in texts:
-        bg, n, total = _dominant(bg_img, (t["x"], t["y"], t["x"] + t["w"], t["y"] + t["h"]))
-        if bg is None:
-            continue
-        fg = (t["color"]["r"], t["color"]["g"], t["color"]["b"])
-        alpha = t["opacity"] * t["color"].get("a", 1)
-        if alpha < 1:
-            fg = _over(fg, bg, alpha)
-        cr = contrast(fg, bg)
-        t["bg"] = _hex(bg); t["fg"] = _hex(fg); t["contrast"] = round(cr, 2)
-        if cr < t["need"] - 0.005:
+    """Run both checks on an already loaded Playwright page. Returns a result dict.
+    Leaves the page as it found it (scroll at top, no injected styles)."""
+    # Settle first (scroll through the page so lazy images load and scroll-triggered entrance
+    # animations start), then finish any running animations, then freeze, so text is not frozen
+    # invisible at the start of a fade-in.
+    pg.evaluate(SETTLE_JS)
+    pg.wait_for_timeout(500)
+    try:
+        pg.evaluate("() => { for (const a of document.getAnimations()) { try { a.finish(); } catch (e) {} } }")
+    except Exception:
+        pass
+    freeze = pg.add_style_tag(content=FREEZE_CSS)
+    try:
+        texts = pg.evaluate(COLLECT_JS)
+        plain = Tiles(pg).capture()
+        hidden = Tiles(pg).capture(hide_text=True)
+        grey_plain = Tiles(pg).capture(grey=True)
+        grey_hidden = Tiles(pg).capture(hide_text=True, grey=True)
+        keys = pg.evaluate(KEY_JS)
+        gone = pg.evaluate(GONE_JS)
+    finally:
+        try:
+            freeze.evaluate("e => e.remove()")
+        except Exception:
+            pass
+
+    fails, skipped = [], []
+    for t, g in zip(texts, gone):
+        if g:
+            skipped.append(t); continue
+        box = (t["x"], t["y"], t["x"] + t["w"], t["y"] + t["h"])
+        ign = tuple(t.get("stickyIds") or ())
+        bg_crop = hidden.crop(box, ignore_sticky=ign)
+        fg_crop = plain.crop(box, ignore_sticky=ign)
+        if bg_crop is None or fg_crop is None or bg_crop.size != fg_crop.size:
+            skipped.append(t); continue
+        bgp, fgp = _pixels(bg_crop), _pixels(fg_crop)
+        glyph_idx = [i for i in range(len(bgp)) if _dist(bgp[i], fgp[i]) > 60]
+        if len(glyph_idx) < 4:
+            # glyphs not separable (e.g. text same colour as background is itself a failure, or not painted)
+            glyph_idx = []
+        bg_clusters = _clusters(bgp)
+        if not bg_clusters:
+            skipped.append(t); continue
+        worst = None
+        fg = _parse_rgb(t.get("color"))
+        alpha = t["opacity"] * (t.get("color") or {}).get("a", 1)
+        if glyph_idx:
+            # The background is what is painted directly behind the glyph ink: the text-hidden
+            # screenshot at the glyph pixels themselves (not neighbouring pixels, which can be a
+            # chip border or outline). Small text is mostly antialiased, so the ink colour is the
+            # element's computed colour (composited with its opacity), not a rendered pixel cluster.
+            under = _clusters([bgp[i] for i in glyph_idx])
+            total_under = sum(n for _, n in under)
+            for bgc, n in under:
+                if n < max(3, 0.10 * total_under):
+                    continue
+                if fg is not None:
+                    ink = _over(fg, bgc, alpha) if alpha < 1 else fg
+                else:
+                    # unsupported paint (gradient, pattern): use the rendered glyph pixel farthest from the background
+                    ink = max((c for c, _ in _clusters([fgp[i] for i in glyph_idx])), key=lambda c: contrast(c, bgc))
+                cr = contrast(ink, bgc)
+                if worst is None or cr < worst[0]:
+                    worst = (cr, ink, bgc)
+        if worst is None:
+            if fg is None:
+                skipped.append(t); continue
+            bgc = bg_clusters[0][0]
+            f = _over(fg, bgc, alpha) if alpha < 1 else fg
+            worst = (contrast(f, bgc), f, bgc)
+        cr, fgc, bgc = worst
+        t["bg"] = _hex(bgc); t["fg"] = _hex(fgc); t["contrast"] = round(cr, 2)
+        if cr < t["need"]:
             fails.append(t)
-    # (b) greyscale
-    keys = pg.evaluate(KEY_JS)
-    pg.add_style_tag(content=GREY_CSS)
-    pg.wait_for_timeout(300)
-    grey_img = _load(pg.screenshot(full_page=True))
+
     grey = {"status": "warning", "items": [], "note": ""}
     if not keys:
         grey["note"] = "no headline-number block found (.kpis or aria-label 'Headline numbers'); key item not identified"
     else:
-        worst = None
+        worst_key = None
         for k in keys:
             box = (k["x"], k["y"], k["x"] + k["w"], k["y"] + k["h"])
-            inner, _, _ = _dominant(grey_img, box)
-            # surroundings: ring 6px outside the key item's box
-            pad = 6
-            ring = []
-            from collections import Counter
-            px = grey_img.load()
-            outer = (max(0, int(k["x"] - pad)), max(0, int(k["y"] - pad)), min(grey_img.width, int(k["x"] + k["w"] + pad)), min(grey_img.height, int(k["y"] + k["h"] + pad)))
-            cnt = Counter(); sums = {}
-            for y in range(outer[1], outer[3]):
-                for x in range(outer[0], outer[2]):
-                    if box[0] - 1 <= x <= box[2] + 1 and box[1] - 1 <= y <= box[3] + 1:
-                        continue
-                    c = px[x, y]; q = _quant(c); cnt[q] += 1
-                    s = sums.setdefault(q, [0, 0, 0])
-                    for i in range(3): s[i] += c[i]
-            if inner is None or not cnt:
+            ign = tuple(k.get("stickyIds") or ())
+            g_on = grey_plain.crop(box, ignore_sticky=ign)
+            g_off = grey_hidden.crop(box, ignore_sticky=ign)
+            ring_on = grey_plain.crop(box, pad=6, ignore_sticky=ign)
+            if g_on is None or g_off is None or g_on.size != g_off.size:
                 continue
-            q, n = cnt.most_common(1)[0]
-            surround = tuple(v / n for v in sums[q])
-            # the inner dominant colour may be the background between glyphs; the glyph colour is the
-            # inner colour farthest (in luminance) from the surroundings
-            m = re.findall(r"[\d.]+", k.get("color") or "")
-            if len(m) >= 3:
-                g = _lum(tuple(float(v) for v in m[:3]))  # CSS grayscale(1) maps a colour to its luminance
-                glyph = (_lin_inv(g),) * 3
-                alpha = k.get("opacity", 1) * (float(m[3]) if len(m) > 3 else 1)
-                if alpha < 1:
-                    glyph = _over(glyph, surround, alpha)
-            else:
-                glyph = _glyph_colour(grey_img, box, surround)
+            on, off = _pixels(g_on), _pixels(g_off)
+            glyph_idx = [i for i in range(len(on)) if _dist(on[i], off[i]) > 40]
+            if len(glyph_idx) < 3:
+                grey["items"].append({"text": k["text"], "sel": k["sel"], "glyph": "-", "surround": "-", "contrast": None,
+                                      "ok": None, "note": "key item glyphs could not be separated from their background"})
+                continue
+            glyph = _clusters([on[i] for i in glyph_idx])[0][0]
+            # surroundings: background inside the key box (gaps between glyphs) plus a ring around it
+            glyph_set = set(glyph_idx)
+            inner_bg = [off[i] for i in range(len(off)) if i not in glyph_set]
+            ring = []
+            if ring_on is not None:
+                rp = ring_on.load(); W, H = ring_on.size
+                # inner box = the key item itself, located inside the padded crop (padding is clamped at page edges)
+                ix0, iy0 = int(k["x"]) - max(0, int(k["x"] - 6)), int(k["y"]) - max(0, int(k["y"] - 6))
+                ix1, iy1 = ix0 + g_on.width, iy0 + g_on.height
+                for y in range(H):
+                    for x in range(W):
+                        if ix0 <= x < ix1 and iy0 <= y < iy1:
+                            continue
+                        ring.append(rp[x, y])
+            surround = _clusters(inner_bg + ring)[0][0]
             cr = contrast(glyph, surround)
-            item = {"text": k["text"], "sel": k["sel"], "glyph": _hex(glyph), "surround": _hex(surround), "contrast": round(cr, 2),
-                    "ok": cr >= 3}
-            grey["items"].append(item)
-            if worst is None or cr < worst:
-                worst = cr
-        if worst is None:
-            grey["note"] = "key item found but could not be sampled"
+            grey["items"].append({"text": k["text"], "sel": k["sel"], "glyph": _hex(glyph), "surround": _hex(surround),
+                                  "contrast": round(cr, 2), "ok": cr >= 3})
+            if worst_key is None or cr < worst_key:
+                worst_key = cr
+        measured = [i for i in grey["items"] if i["contrast"] is not None]
+        if not measured:
+            grey["note"] = "key item found but its glyphs could not be separated from the background"
         else:
-            grey["status"] = "pass" if worst >= 3 else "fail"
-            grey["worst"] = round(worst, 2)
+            grey["status"] = "pass" if worst_key >= 3 else "fail"
+            grey["worst"] = round(worst_key, 2)
+            if len(measured) < len(grey["items"]):
+                grey["note"] = f"{len(grey['items']) - len(measured)} key item(s) could not be measured"
     contrast_status = "pass" if not fails else "fail"
     hard = strict and (contrast_status == "fail" or grey["status"] == "fail")
-    return {"slug": slug, "strict": strict, "textRuns": len(texts), "contrast": {"status": contrast_status, "failing": len(fails),
-            "examples": sorted(fails, key=lambda t: t["contrast"])}, "greyscale": grey, "exit": 1 if hard else 0}
+    return {"slug": slug, "strict": strict, "textRuns": len(texts), "skipped": len(skipped),
+            "contrast": {"status": contrast_status, "failing": len(fails),
+                         "examples": sorted(fails, key=lambda t: t["contrast"])},
+            "greyscale": grey, "exit": 1 if hard else 0}
 
 
-def _glyph_colour(img, box, surround):
-    """Colour inside the box that differs most in luminance from the surroundings (the glyph ink)."""
-    from collections import Counter
-    px = img.load()
-    x0, y0, x1, y1 = (int(box[0]), int(box[1]), int(box[2]) + 1, int(box[3]) + 1)
-    cnt = Counter(); sums = {}
-    for y in range(max(0, y0), min(img.height, y1)):
-        for x in range(max(0, x0), min(img.width, x1)):
-            c = px[x, y]; q = _quant(c, 6); cnt[q] += 1
-            s = sums.setdefault(q, [0, 0, 0])
-            for i in range(3): s[i] += c[i]
-    area = max(1, sum(cnt.values()))
-    best, best_cr = surround, 1.0
-    for q, n in cnt.items():
-        if n < max(3, 0.04 * area):  # ignore antialiasing specks
-            continue
-        c = tuple(v / n for v in sums[q])
-        cr = contrast(c, surround)
-        if cr > best_cr:
-            best, best_cr = c, cr
-    return best
+def _parse_rgb(c):
+    if not c:
+        return None
+    return (c["r"], c["g"], c["b"])
 
 
 def fmt(res):
+    if "error" in res:
+        return f"ERROR {res['slug']}: {res['error']}"
     lines = []
     tag = "FAIL" if res["exit"] else ("WARN" if res["contrast"]["status"] == "fail" or res["greyscale"]["status"] in ("fail", "warning") else "PASS")
     c = res["contrast"]
@@ -319,13 +544,25 @@ def run_urls(urls, strict=False, width=1440, wait_ms=4000):
     with sync_playwright() as p:
         b = p.chromium.launch(args=["--no-sandbox"])
         for u in urls:
-            pg = b.new_page(viewport={"width": width, "height": 1000})
-            pg.goto(u, wait_until="load", timeout=60000)
-            pg.wait_for_timeout(wait_ms)
             from urllib.parse import urlparse
             slug = urlparse(u).path.strip("/").split("/")[-1] or "gallery-home"
-            results.append(check_page(pg, strict=strict, slug=slug))
-            pg.close()
+            pg = None
+            try:
+                pg = b.new_page(viewport={"width": width, "height": 1000}, reduced_motion="reduce")  # end states of entrance animations
+                pg.set_default_timeout(60000)
+                pg.goto(u, wait_until="load", timeout=60000)
+                pg.wait_for_timeout(wait_ms)
+                r = check_page(pg, strict=strict, slug=slug)
+            except Exception as e:  # keep going and keep earlier results if one page breaks
+                # a page that could not be checked is an error; under --strict it fails the run
+                r = {"slug": slug, "strict": strict, "error": f"{type(e).__name__}: {str(e)[:200]}", "exit": 1 if strict else 0}
+            results.append(r)
+            print(fmt(r), flush=True)  # live progress: one block per page as it finishes
+            if pg is not None:
+                try:
+                    pg.close()
+                except Exception:
+                    pass
         b.close()
     return results
 
@@ -338,8 +575,6 @@ def main():
     ap.add_argument("--width", type=int, default=1440)
     a = ap.parse_args()
     res = run_urls(a.urls, strict=a.strict, width=a.width)
-    for r in res:
-        print(fmt(r))
     if a.json:
         json.dump(res, open(a.json, "w"), indent=1)
     sys.exit(1 if any(r["exit"] for r in res) else 0)
