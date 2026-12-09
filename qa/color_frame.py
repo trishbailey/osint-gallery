@@ -183,6 +183,17 @@ GONE_JS = r"""() => {
 }"""
 
 KEY_JS = r"""() => {
+  const cv = document.createElement('canvas'); cv.width = cv.height = 1;
+  const ctx = cv.getContext('2d', {willReadFrequently: true});
+  const parse = c => {
+    if (!c || c === 'none' || /url\(/.test(c)) return null;  // unsupported paint (gradient/pattern): fall back to rendered pixels
+    if (!(window.CSS && CSS.supports && CSS.supports('color', c))) return null;
+    ctx.clearRect(0, 0, 1, 1);
+    ctx.fillStyle = c;
+    ctx.fillRect(0, 0, 1, 1);
+    const d = ctx.getImageData(0, 0, 1, 1).data;
+    return {r: d[0], g: d[1], b: d[2], a: d[3] / 255};
+  };
   const blocks = ['[data-key-item]', '[aria-label*="Headline numbers" i]', '[aria-label*="in numbers" i]', '.kpis'];
   const numberish = e => /\d/.test(e.textContent);
   const visible = e => { const r = e.getBoundingClientRect();
@@ -199,7 +210,7 @@ KEY_JS = r"""() => {
       }
     }
     return {sel: s, stickyIds, text: e.textContent.replace(/\s+/g, ' ').trim().slice(0, 40), x: r.left + scrollX, y: r.top + scrollY, w: r.width, h: r.height,
-            vx: r.left, vy: r.top, color: cs.color, fill: cs.fill, opacity: op}; };
+            vx: r.left, vy: r.top, color: parse(cs.color), fill: cs.fill, opacity: op}; };
   for (const b of blocks) {
     const roots = [...document.querySelectorAll(b)];
     if (!roots.length) continue;
@@ -475,8 +486,22 @@ def check_page(pg, strict=False, slug=""):
             on, off = _pixels(g_on), _pixels(g_off)
             glyph_idx = [i for i in range(len(on)) if _dist(on[i], off[i]) > 40]
             if len(glyph_idx) < 3:
-                grey["items"].append({"text": k["text"], "sel": k["sel"], "glyph": "-", "surround": "-", "contrast": None,
-                                      "ok": None, "note": "key item glyphs could not be separated from their background"})
+                # Glyphs barely change the pixels: either the key item is low contrast in greyscale, or it is not
+                # painted. Estimate from the computed colour converted the way CSS grayscale(1) does (encoded sRGB).
+                surround = _clusters(off)[0][0]
+                kc = _parse_rgb(k.get("color"))
+                if kc is None:
+                    grey["items"].append({"text": k["text"], "sel": k["sel"], "glyph": "-", "surround": _hex(surround), "contrast": None,
+                                          "ok": None, "note": "key item glyphs could not be separated from their background"})
+                    continue
+                alpha = k.get("opacity", 1) * (k.get("color") or {}).get("a", 1)
+                glyph = _css_grey(_over(kc, surround, alpha) if alpha < 1 else kc)
+                cr = contrast(glyph, surround)
+                grey["items"].append({"text": k["text"], "sel": k["sel"], "glyph": _hex(glyph), "surround": _hex(surround),
+                                      "contrast": round(cr, 2), "ok": cr >= 3,
+                                      "note": "glyphs barely changed the pixels; estimated from the computed colour"})
+                if worst_key is None or cr < worst_key:
+                    worst_key = cr
                 continue
             glyph = _clusters([on[i] for i in glyph_idx])[0][0]
             # surroundings: background inside the key box (gaps between glyphs) plus a ring around it
@@ -503,16 +528,26 @@ def check_page(pg, strict=False, slug=""):
         if not measured:
             grey["note"] = "key item found but its glyphs could not be separated from the background"
         else:
-            grey["status"] = "pass" if worst_key >= 3 else "fail"
             grey["worst"] = round(worst_key, 2)
-            if len(measured) < len(grey["items"]):
+            if worst_key < 3:
+                grey["status"] = "fail"
+            elif len(measured) < len(grey["items"]):
+                grey["status"] = "warning"  # some key items could not be measured: do not report a pass
                 grey["note"] = f"{len(grey['items']) - len(measured)} key item(s) could not be measured"
+            else:
+                grey["status"] = "pass"
     contrast_status = "pass" if not fails else "fail"
     hard = strict and (contrast_status == "fail" or grey["status"] == "fail")
     return {"slug": slug, "strict": strict, "textRuns": len(texts), "skipped": len(skipped),
             "contrast": {"status": contrast_status, "failing": len(fails),
                          "examples": sorted(fails, key=lambda t: t["contrast"])},
             "greyscale": grey, "exit": 1 if hard else 0}
+
+
+def _css_grey(rgb):
+    """Grey level produced by CSS filter: grayscale(1), applied to encoded sRGB channels."""
+    g = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+    return (g, g, g)
 
 
 def _parse_rgb(c):
